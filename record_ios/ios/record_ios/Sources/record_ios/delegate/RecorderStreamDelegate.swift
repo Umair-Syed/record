@@ -31,6 +31,18 @@ class RecorderStreamDelegate: NSObject, AudioRecordingStreamDelegate {
 
     let srcFormat = audioEngine.inputNode.inputFormat(forBus: 0)
 
+    // Guard against invalid input format. This happens when the AVAudioSession
+    // input is held by another engine (e.g. a WebRTC SDK during a call) or is
+    // mid-reconfiguration after a route change. If we call installTap with an
+    // invalid format, AVAudioEngine raises the uncatchable NSException
+    // 'IsFormatSampleRateAndChannelCountValid(format)' and the app crashes.
+    guard srcFormat.sampleRate > 0, srcFormat.channelCount > 0 else {
+      throw RecorderError.error(
+        message: "Failed to start recording",
+        details: "Invalid input format from audioEngine (sampleRate=\(srcFormat.sampleRate), channels=\(srcFormat.channelCount)). Audio session may be held by another engine or mid-reconfiguration."
+      )
+    }
+
     m_outputFormat = AVAudioFormat(
       commonFormat: .pcmFormatInt16,
       sampleRate: Double(config.sampleRate),
