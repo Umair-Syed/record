@@ -15,7 +15,14 @@ class RecorderStreamDelegate: NSObject, AudioRecordingStreamDelegate {
 
   private var m_audioEncoder: AudioEnc?
   private var m_outputFormat: AVAudioFormat?
-  
+
+  // Rebuild support for live AVAudioEngine configuration changes (e.g. route change).
+  private var m_recordEventHandler: RecordStreamHandler?
+  private var m_converter: AVAudioConverter?
+  private var m_configChangeObserver: NSObjectProtocol?
+  private let m_rebuildQueue = DispatchQueue(label: "record_ios.rebuild")
+  private var m_isRebuilding = false
+
   init(manageAudioSession: Bool, onRecord: @escaping () -> (), onPause: @escaping () -> (), onStop: @escaping () -> ()) {
     m_manageAudioSession = manageAudioSession
     m_onRecord = onRecord
@@ -65,6 +72,8 @@ class RecorderStreamDelegate: NSObject, AudioRecordingStreamDelegate {
     }
     converter.sampleRateConverterQuality = AVAudioQuality.high.rawValue
 
+    m_recordEventHandler = recordEventHandler
+    m_converter = converter
 
     audioEngine.inputNode.installTap(
       onBus: m_bus,
@@ -85,10 +94,30 @@ class RecorderStreamDelegate: NSObject, AudioRecordingStreamDelegate {
     self.m_audioEngine = audioEngine
     self.config = config
 
+    // Observe live engine configuration changes (route changes etc.). When the
+    // OS invalidates the current input format we must tear down the tap and
+    // rebuild it against the new format, otherwise AVAudioEngine raises the
+    // uncatchable IsFormatSampleRateAndChannelCountValid(format) NSException
+    // from a CoreAudio worker thread.
+    m_configChangeObserver = NotificationCenter.default.addObserver(
+      forName: .AVAudioEngineConfigurationChange,
+      object: audioEngine,
+      queue: nil
+    ) { [weak self] _ in
+      self?.handleConfigurationChange()
+    }
+
     m_onRecord()
   }
-  
+
   func stop(completionHandler: @escaping (String?) -> ()) {
+    if let observer = m_configChangeObserver {
+      NotificationCenter.default.removeObserver(observer)
+      m_configChangeObserver = nil
+    }
+    m_recordEventHandler = nil
+    m_converter = nil
+
     if let audioEngine = m_audioEngine {
       do {
         try setVoiceProcessing(echoCancel: false, autoGain: false, audioEngine: audioEngine)
@@ -120,7 +149,72 @@ class RecorderStreamDelegate: NSObject, AudioRecordingStreamDelegate {
     try m_audioEngine?.start()
     m_onRecord()
   }
-  
+
+  // Called from AVAudioEngineConfigurationChange notifications. Serialized on
+  // m_rebuildQueue to prevent re-entry when the OS fires back-to-back events.
+  private func handleConfigurationChange() {
+    m_rebuildQueue.async { [weak self] in
+      guard let self = self else { return }
+      if self.m_isRebuilding { return }
+      self.m_isRebuilding = true
+      defer { self.m_isRebuilding = false }
+
+      guard let audioEngine = self.m_audioEngine,
+            let dstFormat = self.m_outputFormat,
+            let recordEventHandler = self.m_recordEventHandler else {
+        return
+      }
+      let bufferSize = self.config?.streamBufferSize ?? 1024
+
+      // Tear down the current tap + engine.
+      audioEngine.inputNode.removeTap(onBus: self.m_bus)
+      audioEngine.stop()
+
+      // Re-validate input format. If the OS has not yet settled we bail out
+      // gracefully rather than crashing the app.
+      let newSrcFormat = audioEngine.inputNode.inputFormat(forBus: 0)
+      guard newSrcFormat.sampleRate > 0, newSrcFormat.channelCount > 0 else {
+        print("record_ios: invalid input format after route change (sampleRate=\(newSrcFormat.sampleRate), channels=\(newSrcFormat.channelCount)) — tearing down")
+        self.stop { _ in }
+        return
+      }
+
+      // Rebuild the converter for the new source format (sample-rate-aware).
+      guard let newConverter = AVAudioConverter(from: newSrcFormat, to: dstFormat) else {
+        print("record_ios: failed to build AVAudioConverter after route change — tearing down")
+        self.stop { _ in }
+        return
+      }
+      newConverter.sampleRateConverterQuality = AVAudioQuality.high.rawValue
+      self.m_converter = newConverter
+
+      // Reinstall the tap with the new format.
+      audioEngine.inputNode.installTap(
+        onBus: self.m_bus,
+        bufferSize: AVAudioFrameCount(bufferSize),
+        format: newSrcFormat
+      ) { [weak self] (buffer, _) -> Void in
+        guard let self = self,
+              let converter = self.m_converter,
+              let dstFormat = self.m_outputFormat else { return }
+        self.stream(
+          buffer: buffer,
+          dstFormat: dstFormat,
+          converter: converter,
+          recordEventHandler: recordEventHandler
+        )
+      }
+
+      audioEngine.prepare()
+      do {
+        try audioEngine.start()
+      } catch {
+        print("record_ios: failed to restart audioEngine after route change: \(error) — tearing down")
+        self.stop { _ in }
+      }
+    }
+  }
+
   func cancel() throws {
     stop { path in }
   }
